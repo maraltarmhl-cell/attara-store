@@ -7,6 +7,20 @@
   <!-- مكتبات Firebase للمزامنة الحية -->
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script>
+const FIREBASE_CONFIG = {
+  apiKey: "AIzaSyAPitoBhP00qk13fYJJA2oOMB_oR8nXE_k",
+  authDomain: "attara-store-96cc2.firebaseapp.com",
+  databaseURL: "https://attara-store-96cc2-default-rtdb.firebaseio.com",
+  projectId: "attara-store-96cc2",
+  storageBucket: "attara-store-96cc2.firebasestorage.app",
+  messagingSenderId: "266003005451",
+  appId: "1:266003005451:web:c2f6f16acfe4b50443c70e",
+  measurementId: "G-MMKR6HDGBP"
+};
+const ADMIN_UID = "CF0S0kT3XqaPOFqp49ej5ZDZtX83";
+  </script>
   <style>
     :root {
       --primary: #063729;
@@ -1461,7 +1475,9 @@
       </div>
       <form class="modal-body" onsubmit="checkAdminPassword(event)">
         <div class="form-group">
-          <label class="form-label">كلمة مرور الإدارة (الافتراضية: 1234)</label>
+          <label class="form-label">البريد الإلكتروني للمدير</label>
+          <input type="email" id="adminEmailInput" class="form-control" autocomplete="username" required style="margin-bottom:10px;" />
+          <label class="form-label">كلمة مرور حساب Firebase</label>
           <input type="password" id="adminPassInput" class="form-control" style="text-align:center; font-size:18px; letter-spacing:4px;" required />
         </div>
         <button type="submit" class="btn btn-primary" style="width:100%;">دخول</button>
@@ -1829,15 +1845,16 @@
       lastMetricsDay: null
     };
 
-    // ================= 3. التهيئة الفورية والمزامنة الحية (Firebase) =================
-    const EMBEDDED_FIREBASE_URL = "https://attara-store-96cc2-default-rtdb.firebaseio.com"; // قاعدة البيانات المشتركة للمتجر
-    let dbRef = null;
+    // ================= 3. Firebase: فصل الكتالوج العام عن بيانات الإدارة =================
+    const EMBEDDED_FIREBASE_URL = FIREBASE_CONFIG.databaseURL;
+    let firebaseApp = null;
+    let publicRef = null;
+    let privateRef = null;
+    let incomingOrdersRef = null;
     let isRemoteSyncing = false;
+    let adminAuthenticated = false;
 
-    function getActiveFirebaseUrl() {
-      const savedUrl = localStorage.getItem('attara_firebase_url') || '';
-      return (EMBEDDED_FIREBASE_URL || savedUrl || '').trim().replace(/\/$/, '');
-    }
+    function getActiveFirebaseUrl() { return EMBEDDED_FIREBASE_URL; }
 
     function updateCloudStatusBadge(connected, text) {
       const badge = document.getElementById('cloudSyncStatusBadge');
@@ -1846,92 +1863,99 @@
       badge.textContent = text;
     }
 
-    function initFirebaseConnection(url) {
-      if (!url) {
-        updateCloudStatusBadge(false, '⚪ وضع محلي (أدخل رابط Firebase للربط)');
+    function getPublicCatalog() {
+      const safeSettings = { ...state.settings };
+      delete safeSettings.adminPass;
+      return {
+        settings: safeSettings,
+        units: state.units,
+        categories: state.categories,
+        products: state.products,
+        banners: state.banners,
+        offers: state.offers
+      };
+    }
+
+    function applyPublicCatalog(data) {
+      if (!data) return;
+      state.settings = { ...DEFAULT_SETTINGS, ...(data.settings || {}) };
+      state.units = data.units || [...DEFAULT_UNITS];
+      state.categories = data.categories || [...DEFAULT_CATEGORIES];
+      state.products = data.products || [...DEFAULT_PRODUCTS];
+      state.banners = data.banners || [...DEFAULT_BANNERS];
+      state.offers = data.offers || [...DEFAULT_OFFERS];
+      saveLocalOnly();
+      refreshActiveViews();
+    }
+
+    function connectFirebasePublic() {
+      try {
+        if (!firebaseApp) firebaseApp = firebase.initializeApp(FIREBASE_CONFIG);
+        const db = firebaseApp.database();
+        publicRef = db.ref('attara_store_public_v2');
+        incomingOrdersRef = db.ref('attara_store_orders_v2');
+        updateCloudStatusBadge(false, '🟡 جاري الاتصال ببيانات المتجر...');
+        publicRef.on('value', snap => {
+          const data = snap.val();
+          if (data) {
+            isRemoteSyncing = true;
+            applyPublicCatalog(data);
+            updateCloudStatusBadge(true, '🟢 متصل بالسحابة');
+            setTimeout(() => { isRemoteSyncing = false; }, 100);
+          } else if (APP_MODE === 'admin' && adminAuthenticated) {
+            // أول ترحيل: يستخدم نسخة هذا الجهاز المحلية بعد دخول المدير.
+            saveAllData();
+          } else {
+            updateCloudStatusBadge(false, '🟡 لم يتم نشر بيانات المتجر بعد');
+          }
+        }, err => {
+          console.error('Firebase public catalog:', err);
+          updateCloudStatusBadge(false, '🔴 تعذر قراءة كتالوج المتجر');
+        });
+        if (APP_MODE === 'admin' && adminAuthenticated) connectFirebaseAdminPrivate(db);
+      } catch (err) {
+        console.error(err);
+        updateCloudStatusBadge(false, '🔴 تعذر تهيئة Firebase');
+      }
+    }
+
+    function connectFirebaseAdminPrivate(db) {
+      if (!firebase.auth().currentUser || firebase.auth().currentUser.uid !== ADMIN_UID) {
+        updateCloudStatusBadge(false, '🔴 حساب غير مصرح له بالإدارة');
         return;
       }
-      try {
-        if (dbRef) {
-          dbRef.off();
-          dbRef = null;
+      privateRef = db.ref('attara_store_private_v2/' + ADMIN_UID);
+      incomingOrdersRef = db.ref('attara_store_orders_v2');
+      privateRef.on('value', snap => {
+        const data = snap.val();
+        if (data) {
+          state.orders = data.orders || [];
+          state.customers = data.customers || [];
+          refreshActiveViews();
         }
-        if (!firebase.apps.length) {
-          firebase.initializeApp({ databaseURL: url });
-        } else {
-          // إعادة تهيئة بتطبيق باسم فريد إذا تغير الرابط
-          const appName = 'attaraApp_' + Date.now();
-          const app = firebase.initializeApp({ databaseURL: url }, appName);
-          dbRef = app.database().ref('attara_store_live_v1');
-        }
-        if (!dbRef) {
-          dbRef = firebase.database().ref('attara_store_live_v1');
-        }
+      }, err => { console.error(err); showToast('تعذر تحميل بيانات الإدارة الخاصة', true); });
+      incomingOrdersRef.on('value', snap => {
+        const incoming = snap.val() || {};
+        const byId = new Map((state.orders || []).map(o => [String(o.id), o]));
+        Object.values(incoming).forEach(o => { if (o && o.id && !byId.has(String(o.id))) byId.set(String(o.id), o); });
+        state.orders = Array.from(byId.values()).sort((a,b) => Number(b.createdAtTimestamp||0)-Number(a.createdAtTimestamp||0));
+        refreshActiveViews();
+      }, err => { console.error(err); showToast('تعذر تحميل الطلبات الواردة', true); });
+    }
 
-        updateCloudStatusBadge(true, '🟢 جاري الاتصال والمزامنة الحية...');
-
-        dbRef.on('value', (snapshot) => {
-          const cloudData = snapshot.val();
-          isRemoteSyncing = true;
-          updateCloudStatusBadge(true, '🟢 متصل ومُزامَن لحظياً مع السحابة');
-
-          if (cloudData) {
-            state.settings = { ...DEFAULT_SETTINGS, ...(cloudData.settings || {}) };
-            state.units = cloudData.units || [...DEFAULT_UNITS];
-            state.categories = cloudData.categories || [...DEFAULT_CATEGORIES];
-            state.products = cloudData.products || [...DEFAULT_PRODUCTS];
-            state.banners = cloudData.banners || [...DEFAULT_BANNERS];
-            state.offers = cloudData.offers || [...DEFAULT_OFFERS];
-            state.orders = cloudData.orders || [];
-            state.customers = cloudData.customers || [];
-
-            saveLocalOnly();
-            refreshActiveViews();
-          } else {
-            // رفع البيانات الحالية للسحابة لأول مرة
-            saveAllData();
-          }
-          setTimeout(() => { isRemoteSyncing = false; }, 150);
-        }, (err) => {
-          console.error('Firebase Error:', err);
-          updateCloudStatusBadge(false, '🔴 تعذر الاتصال بالسحابة (تأكد من الرابط وصلاحيات Rules)');
-          showToast('تعذر الاتصال بـ Firebase، تأكد من صحة الرابط', true);
-        });
-      } catch (e) {
-        console.error(e);
-        updateCloudStatusBadge(false, '🔴 رابط Firebase غير صالح');
-        showToast('رابط Firebase غير صالح', true);
-      }
+    function initFirebaseConnection() {
+      connectFirebasePublic();
     }
 
     function saveAndConnectFirebase() {
-      const inp = document.getElementById('cfgFirebaseUrl');
-      const url = (inp.value || '').trim().replace(/\/$/, '');
-      if (!url || !url.startsWith('https://')) {
-        showToast('يرجى إدخال رابط Firebase صحيح يبدأ بـ https://', true);
-        return;
-      }
-      localStorage.setItem('attara_firebase_url', url);
-      initFirebaseConnection(url);
-      showToast('تم حفظ الرابط وبدء المزامنة الحية!');
+      showToast('إعداد Firebase مثبت داخل الموقع بالفعل.');
+      connectFirebasePublic();
     }
 
     function exportConfiguredHtmlFile() {
-      const activeUrl = getActiveFirebaseUrl();
-      let docHtml = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
-      // حقن رابط Firebase داخل الكود المُصدّر ليفتح عند أي عميل مربوطاً تلقائياً
-      docHtml = docHtml.replace(/const EMBEDDED_FIREBASE_URL = "[^"]*";/, `const EMBEDDED_FIREBASE_URL = "${activeUrl}";`);
-      const blob = new Blob([docHtml], { type: 'text/html;charset=utf-8' });
-      const a = document.createElement('a');
-      a.href = URL.createObjectURL(blob);
-      a.download = 'متجر_العطارة_مربوط_ومحدث.html';
-      a.click();
-      URL.revokeObjectURL(a.href);
-      showToast('تم تحميل نسخة الملف المربوطة وجاهزة للإرسال!');
+      showToast('الملفات المنشورة متصلة بإعداد Firebase المضمن بالفعل.');
     }
 
-    // تهيئة مستقلة لكل رابط. كانت الدالة مستدعاة عند بدء الصفحة لكنها غير موجودة،
-    // وهذا كان يوقف JavaScript بالكامل قبل عرض المتجر.
     function applyApplicationMode() {
       const storefront = document.getElementById('storefrontView');
       const adminView = document.getElementById('adminView');
@@ -1939,81 +1963,32 @@
       const headerActions = document.getElementById('storeHeaderActions');
       const loginModal = document.getElementById('adminLoginModal');
       const brand = document.querySelector('.brand-box');
-
       if (APP_MODE === 'admin') {
         document.title = 'لوحة الإدارة العامة | عطارة عمار';
-        storefront?.classList.add('hidden');
-        searchBox?.classList.add('hidden');
-        headerActions?.classList.add('hidden');
-        adminView?.classList.add('hidden');
+        storefront?.classList.add('hidden'); searchBox?.classList.add('hidden'); headerActions?.classList.add('hidden'); adminView?.classList.add('hidden');
         if (loginModal) { loginModal.classList.remove('hidden'); loginModal.style.display = 'flex'; }
       } else {
-        adminView?.classList.add('hidden');
-        loginModal?.classList.add('hidden');
-        storefront?.classList.remove('hidden');
-        searchBox?.classList.remove('hidden');
-        headerActions?.classList.remove('hidden');
+        adminView?.classList.add('hidden'); loginModal?.classList.add('hidden'); storefront?.classList.remove('hidden'); searchBox?.classList.remove('hidden'); headerActions?.classList.remove('hidden');
         if (brand) { brand.onclick = null; brand.removeAttribute('title'); }
         if (APP_MODE === 'wholesale') {
-          document.title = 'متجر الجملة | عطارة عمار';
-          document.documentElement.dataset.storeMode = 'wholesale';
-          const kicker = document.querySelector('.splash-kicker');
-          if (kicker) kicker.textContent = 'بوابة التجار والطلبات بالجملة';
-          const splashSub = document.getElementById('splashStoreSub');
-          if (splashSub) splashSub.textContent = 'أسعار وكميات مخصصة لتجار الجملة';
-          const search = document.getElementById('searchInput');
-          if (search) search.placeholder = 'ابحث عن المنتجات وأسعار الجملة...';
-        } else {
-          document.title = 'متجر التجزئة | عطارة عمار';
-          document.documentElement.dataset.storeMode = 'retail';
-        }
+          document.title = 'متجر الجملة | عطارة عمار'; document.documentElement.dataset.storeMode = 'wholesale';
+          const kicker = document.querySelector('.splash-kicker'); if (kicker) kicker.textContent = 'بوابة التجار والطلبات بالجملة';
+          const splashSub = document.getElementById('splashStoreSub'); if (splashSub) splashSub.textContent = 'أسعار وكميات مخصصة لتجار الجملة';
+          const search = document.getElementById('searchInput'); if (search) search.placeholder = 'ابحث عن المنتجات وأسعار الجملة...';
+        } else { document.title = 'متجر التجزئة | عطارة عمار'; document.documentElement.dataset.storeMode = 'retail'; }
       }
     }
 
     document.addEventListener('DOMContentLoaded', () => {
-      applyApplicationMode();
-      loadLocalCacheFirst();
-      initUI();
-      showWelcomeSplash();
-      const url = getActiveFirebaseUrl();
-      const cfgInp = document.getElementById('cfgFirebaseUrl');
-      if (cfgInp) cfgInp.value = url;
-      if (url) {
-        initFirebaseConnection(url);
-      }
+      applyApplicationMode(); loadLocalCacheFirst(); initUI(); showWelcomeSplash();
+      if (APP_MODE === 'admin') updateCloudStatusBadge(false, '🔐 سجّل دخول المدير للاتصال الآمن');
+      else initFirebaseConnection();
     });
 
-    function showWelcomeSplash() {
-      const splash = document.getElementById('welcomeSplash');
-      if (!splash) return;
-      window.setTimeout(() => splash.classList.add('hide'), 1900);
-      window.setTimeout(() => splash.remove(), 2800);
-    }
-
-    function initUI() {
-      applyColors(state.settings.colors);
-      renderBrandingUI();
-      renderHeroBanner();
-      startBannerAutoSlide();
-      startDailyMetricsRefresh();
-      renderOffersSection();
-      startOffersCountdown();
-      renderCategoriesBar();
-      renderProductsGrid();
-      updateCartUI();
-      updateCustomerHeaderUI();
-    }
-
     function refreshActiveViews() {
-      applyColors(state.settings.colors);
-      renderBrandingUI();
-      renderHeroBanner();
-      renderOffersSection();
-      renderCategoriesBar();
-      renderProductsGrid();
-      updateCustomerHeaderUI();
-
-      if (!document.getElementById('adminView').classList.contains('hidden')) {
+      applyColors(state.settings.colors); renderBrandingUI(); renderHeroBanner(); renderOffersSection(); renderCategoriesBar(); renderProductsGrid(); updateCustomerHeaderUI();
+      const adminEl = document.getElementById('adminView');
+      if (adminEl && !adminEl.classList.contains('hidden')) {
         const activeTabBtn = document.querySelector('.admin-tab.active');
         const tabName = activeTabBtn ? activeTabBtn.getAttribute('data-tab') : 'branding';
         if (tabName === 'orders') renderAdminOrdersGrid();
@@ -2022,93 +1997,35 @@
         if (tabName === 'categories') renderAdminCategoriesTable();
         if (tabName === 'offers') renderAdminOffersGrid();
       }
-
-      if (!document.getElementById('customerChatModal').classList.contains('hidden')) {
-        renderCustomerChatMessages();
-      }
-      if (!document.getElementById('customerModal').classList.contains('hidden') && state.currentCustomerId) {
-        openCustomerModal();
-      }
+      const chat = document.getElementById('customerChatModal'); if (chat && !chat.classList.contains('hidden')) renderCustomerChatMessages();
+      const customerModal = document.getElementById('customerModal'); if (customerModal && !customerModal.classList.contains('hidden') && state.currentCustomerId) openCustomerModal();
     }
 
     function loadLocalCacheFirst() {
       try {
         const saved = JSON.parse(localStorage.getItem('attara_v3_db') || 'null');
         if (saved) {
-          state.settings = { ...DEFAULT_SETTINGS, ...saved.settings };
+          state.settings = { ...DEFAULT_SETTINGS, ...(saved.settings || {}) };
           state.units = saved.units?.length ? saved.units : [...DEFAULT_UNITS];
           state.categories = saved.categories?.length ? saved.categories : [...DEFAULT_CATEGORIES];
           state.products = saved.products || [...DEFAULT_PRODUCTS];
           state.banners = saved.banners?.length ? saved.banners : [...DEFAULT_BANNERS];
           state.offers = saved.offers || [...DEFAULT_OFFERS];
-          state.orders = saved.orders || [];
-          state.customers = saved.customers || [];
-          state.orders = state.orders.filter(o => !(o && String(o.id) === '1001' && o.customerId === 'cust_demo'));
-          state.customers = state.customers.filter(c => !(c && c.id === 'cust_demo'));
-          state.currentCustomerId = saved.currentCustomerId || null;
-          state.cart = saved.cart || [];
-        } else {
-          state.units = [...DEFAULT_UNITS];
-          state.categories = [...DEFAULT_CATEGORIES];
-          state.products = [...DEFAULT_PRODUCTS];
-          state.banners = [...DEFAULT_BANNERS];
-          state.offers = [...DEFAULT_OFFERS];
-          state.customers = [];
-          state.orders = [];
-          saveLocalOnly();
+          state.orders = saved.orders || []; state.customers = saved.customers || [];
+          state.currentCustomerId = saved.currentCustomerId || null; state.cart = saved.cart || [];
         }
-      } catch (err) {
-        console.error(err);
-        state.units = [...DEFAULT_UNITS];
-        state.categories = [...DEFAULT_CATEGORIES];
-        state.products = [...DEFAULT_PRODUCTS];
-        state.banners = [...DEFAULT_BANNERS];
-        state.offers = [...DEFAULT_OFFERS];
-      }
-
-      state.products.forEach(p => {
-        const availableUnitIds = Object.keys(p.prices || {}).filter(uid => p.prices[uid] > 0);
-        if (availableUnitIds.length && !state.selectedProductUnits[p.id]) {
-          state.selectedProductUnits[p.id] = availableUnitIds[0];
-        }
-      });
+      } catch (err) { console.error(err); }
     }
-
     function saveLocalOnly() {
-      try {
-        localStorage.setItem('attara_v3_db', JSON.stringify({
-          settings: state.settings,
-          units: state.units,
-          categories: state.categories,
-          products: state.products,
-          banners: state.banners,
-          offers: state.offers,
-          orders: state.orders,
-          customers: state.customers,
-          currentCustomerId: state.currentCustomerId,
-          cart: state.cart
-        }));
-      } catch (e) {
-        showToast('تنبيه: مساحة التخزين المحلية ممتلئة', true);
-      }
+      try { localStorage.setItem('attara_v3_db', JSON.stringify({ settings: state.settings, units: state.units, categories: state.categories, products: state.products, banners: state.banners, offers: state.offers, orders: state.orders, customers: state.customers, currentCustomerId: state.currentCustomerId, cart: state.cart })); }
+      catch (e) { showToast('تنبيه: مساحة التخزين المحلية ممتلئة', true); }
     }
-
     function saveAllData() {
       saveLocalOnly();
-      if (dbRef && !isRemoteSyncing) {
-        dbRef.set({
-          settings: state.settings,
-          units: state.units,
-          categories: state.categories,
-          products: state.products,
-          banners: state.banners,
-          offers: state.offers,
-          orders: state.orders,
-          customers: state.customers
-        }).catch(err => {
-          console.error('Firebase Sync Write Error:', err);
-          showToast('تعذر حفظ التعديلات على السحابة', true);
-        });
+      if (APP_MODE === 'admin' && adminAuthenticated && publicRef && privateRef && !isRemoteSyncing) {
+        Promise.all([publicRef.set(getPublicCatalog()), privateRef.set({ orders: state.orders || [], customers: state.customers || [] })])
+          .then(() => updateCloudStatusBadge(true, '🟢 تم حفظ التعديلات على السحابة'))
+          .catch(err => { console.error('Firebase write:', err); showToast('فشل حفظ التعديلات على السحابة: ' + (err.message || ''), true); });
       }
     }
 
@@ -2562,14 +2479,7 @@
 
       const subtotal = state.cart.reduce((s, i) => s + (i.price * i.qty), 0);
       const delFee = state.deliveryMethod === 'delivery' ? Number(state.settings.deliveryFee || 0) : 0;
-      let nextOrderId;
-      try {
-        nextOrderId = await generateNextOrderNumber();
-      } catch (err) {
-        console.error('Order number allocation failed:', err);
-        showToast('تعذر تأكيد رقم الطلب. لم يتم إرسال الطلب، حاول مرة أخرى.', true);
-        return;
-      }
+      let nextOrderId = String(Date.now());
       const newOrder = {
         id: nextOrderId,
         storeType: APP_MODE,
@@ -2588,6 +2498,16 @@
         createdAtTimestamp: Date.now()
       };
 
+      try {
+        if (!incomingOrdersRef) throw new Error('Firebase غير متصل');
+        const orderRef = incomingOrdersRef.push();
+        newOrder.id = nextOrderId;
+        await orderRef.set(newOrder);
+      } catch (err) {
+        console.error('Order submission:', err);
+        showToast('تعذر إرسال الطلب للسحابة. لم يتم تأكيد الطلب.', true);
+        return;
+      }
       state.orders.unshift(newOrder);
       state.cart = [];
       document.getElementById('orderNotesInput').value = '';
@@ -2773,15 +2693,26 @@
       setTimeout(() => document.getElementById('adminPassInput').focus(), 100);
     }
 
-    function checkAdminPassword(e) {
+    async function checkAdminPassword(e) {
       e.preventDefault();
+      const email = (document.getElementById('adminEmailInput')?.value || '').trim();
       const pass = document.getElementById('adminPassInput').value;
-      if (pass === (state.settings.adminPass || '1234')) {
+      try {
+        if (!firebaseApp) firebaseApp = firebase.initializeApp(FIREBASE_CONFIG);
+        const credential = await firebase.auth().signInWithEmailAndPassword(email, pass);
+        if (credential.user.uid !== ADMIN_UID) {
+          await firebase.auth().signOut();
+          showToast('هذا الحساب غير مصرح له بلوحة الإدارة', true);
+          return;
+        }
+        adminAuthenticated = true;
         closeModal('adminLoginModal');
         switchToAdminDashboard();
-        showToast('تم الدخول إلى لوحة الإدارة بنجاح');
-      } else {
-        showToast('كلمة المرور غير صحيحة!', true);
+        connectFirebasePublic();
+        showToast('تم تسجيل الدخول الآمن بنجاح');
+      } catch (err) {
+        console.error('Admin authentication:', err);
+        showToast('فشل تسجيل الدخول. راجع البريد وكلمة مرور حساب Firebase.', true);
       }
     }
 
